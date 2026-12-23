@@ -1,0 +1,72 @@
+name: Build Python plugin template
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+
+      - name: Run build script contract tests
+        run: python3 -m unittest scripts/test_build.py
+
+      - name: Configure SDK via setup.sh
+        run: ./scripts/setup.sh --channel beta
+
+      - name: Verify SDK import and package plugin ZIP
+        run: |
+          set -euo pipefail
+          .venv/bin/python -c "import turboism; import main; assert hasattr(main, 'StarterPlugin')"
+          .venv/bin/python scripts/build.py
+          .venv/bin/python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          zips = list(Path("dist").glob("*.zip"))
+          assert len(zips) == 1, f"Expected 1 ZIP in dist/, found {zips}"
+          with zipfile.ZipFile(zips[0], "r") as zf:
+              names = set(zf.namelist())
+          assert "plugin.json" in names
+          assert "main.py" in names
+          assert not any(n.startswith(("scripts/", ".venv/", ".github/")) for n in names)
+          print(f"Verified {zips[0].name} ({len(names)} entries)")
+          PY
+
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+
+      - name: Run build script contract tests
+        shell: pwsh
+        run: python -m unittest scripts/test_build.py
+
+      - name: Configure SDK via setup.ps1
+        shell: pwsh
+        run: .\scripts\setup.ps1 -Channel beta
+
+      - name: Verify SDK import and package plugin ZIP
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -c "import turboism; import main; assert hasattr(main, 'StarterPlugin')"
+          .\.venv\Scripts\python.exe scripts\build.py
