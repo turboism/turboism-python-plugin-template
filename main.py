@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from turboism.action import Action
 from turboism.cubism.id import ParameterId
 from turboism.plugin import PluginContext
+
+ACTION_ID = "com.example.my-python-plugin.bump-angle"
+ACTION_LABEL = "Bump Angle X (+5)"
+TARGET_PARAMETER_ID = "ParamAngleX"
+ANGLE_DELTA = 5.0
 
 
 class StarterPlugin:
@@ -12,7 +19,7 @@ class StarterPlugin:
 
     def __init__(self) -> None:
         self.ctx: PluginContext | None = None
-        self.registration = None
+        self.registration: Any = None
 
     def init(self, ctx: PluginContext) -> None:
         self.ctx = ctx
@@ -23,17 +30,17 @@ class StarterPlugin:
             return
         ctx = self.ctx
 
-        def bump_angle(_action_context) -> None:
+        def bump_angle(_action_context: Any) -> None:
             model = ctx.cubism().model().active()
             if model is None:
                 return
-            parameter = model.parameters().find_by_id(ParameterId("ParamAngleX"))
+            parameter = model.parameters().find_by_id(ParameterId(TARGET_PARAMETER_ID))
             if parameter is not None:
-                parameter.set_value(parameter.get_value() + 5.0)
+                parameter.set_value(parameter.get_value() + ANGLE_DELTA)
 
         self.registration = ctx.actions().register(
-            "com.example.my-python-plugin.bump-angle",
-            Action.of("com.example.my-python-plugin.bump-angle", "Bump Angle X (+5)", bump_angle),
+            ACTION_ID,
+            Action.of(ACTION_ID, ACTION_LABEL, bump_angle),
         )
 
     def disable(self) -> None:

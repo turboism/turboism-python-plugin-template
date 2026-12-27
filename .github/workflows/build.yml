@@ -19,33 +19,76 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
 
-      - name: Run build script contract tests
-        run: python3 -m unittest scripts/test_build.py
+      - name: Run script contract tests
+        run: python3 -m unittest scripts/test_build.py scripts/test_setup.py
 
       - name: Configure SDK via setup.sh
-        run: ./scripts/setup.sh --channel beta
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/setup.sh --channel beta --non-interactive
 
-      - name: Verify SDK import and package plugin ZIP
+      - name: Run mypy static type checks
         run: |
           set -euo pipefail
-          .venv/bin/python -c "import turboism; import main; assert hasattr(main, 'StarterPlugin')"
-          .venv/bin/python scripts/build.py
+          .venv/bin/python -m pip install --disable-pip-version-check mypy
+          .venv/bin/python -m mypy --config-file pyproject.toml main.py tests/test_plugin.py
+
+      - name: Run plugin unit tests
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+      - name: Validate plugin source directory
+        run: .venv/bin/turboism-plugin validate .
+
+      - name: Verify deterministic double packaging and SHA-256 sidecar
+        run: |
+          set -euo pipefail
           .venv/bin/python - <<'PY'
+          import hashlib
+          import subprocess
           import zipfile
           from pathlib import Path
 
-          zips = list(Path("dist").glob("*.zip"))
+          dist_dir = Path("dist")
+          cli = Path(".venv/bin/turboism-plugin")
+          venv_python = Path(".venv/bin/python")
+
+          subprocess.run([str(venv_python), "scripts/build.py"], check=True)
+          zips = sorted(dist_dir.glob("*.zip"))
           assert len(zips) == 1, f"Expected 1 ZIP in dist/, found {zips}"
-          with zipfile.ZipFile(zips[0], "r") as zf:
+          zip_path = zips[0]
+          sha_path = Path(f"{zip_path}.sha256")
+          assert sha_path.is_file(), f"Missing SHA-256 sidecar: {sha_path}"
+
+          first_bytes = zip_path.read_bytes()
+          first_sha = sha_path.read_text(encoding="utf-8")
+
+          subprocess.run([str(venv_python), "scripts/build.py"], check=True)
+          second_bytes = zip_path.read_bytes()
+          second_sha = sha_path.read_text(encoding="utf-8")
+
+          assert first_bytes == second_bytes, "Consecutive ZIP builds are not byte-identical"
+          assert first_sha == second_sha, "Consecutive .sha256 sidecars differ"
+
+          digest = hashlib.sha256(first_bytes).hexdigest()
+          assert first_sha.strip() == f"{digest}  {zip_path.name}", f"Unexpected sidecar: {first_sha!r}"
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
               names = set(zf.namelist())
           assert "plugin.json" in names
           assert "main.py" in names
-          assert not any(n.startswith(("scripts/", ".venv/", ".github/")) for n in names)
-          print(f"Verified {zips[0].name} ({len(names)} entries)")
+          assert "cubism-versions.json" in names
+          assert not any(
+              n.startswith(("scripts/", "tests/", ".venv/", ".github/"))
+              or n in {"requirements.txt", "pyproject.toml", "pyrightconfig.json"}
+              for n in names
+          )
+
+          subprocess.run([str(cli), "validate", str(zip_path)], check=True)
+          print(f"Verified deterministic {zip_path.name} ({len(names)} entries, sha256={digest[:12]}...)")
           PY
 
   build-windows:
@@ -53,20 +96,85 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
 
-      - name: Run build script contract tests
+      - name: Run script contract tests
         shell: pwsh
-        run: python -m unittest scripts/test_build.py
+        run: python -m unittest scripts/test_build.py scripts/test_setup.py
 
       - name: Configure SDK via setup.ps1
         shell: pwsh
-        run: .\scripts\setup.ps1 -Channel beta
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .\scripts\setup.ps1 -Channel beta -NonInteractive
 
-      - name: Verify SDK import and package plugin ZIP
+      - name: Run mypy static type checks
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe -c "import turboism; import main; assert hasattr(main, 'StarterPlugin')"
-          .\.venv\Scripts\python.exe scripts\build.py
+          .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check mypy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m mypy --config-file pyproject.toml main.py tests/test_plugin.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run plugin unit tests
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate plugin source directory
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\turboism-plugin.exe validate .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify deterministic double packaging and SHA-256 sidecar
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          dist_dir = Path("dist")
+          cli = Path(".venv/Scripts/turboism-plugin.exe")
+          venv_python = Path(".venv/Scripts/python.exe")
+
+          subprocess.run([str(venv_python), "scripts/build.py"], check=True)
+          zips = sorted(dist_dir.glob("*.zip"))
+          assert len(zips) == 1, f"Expected 1 ZIP in dist/, found {zips}"
+          zip_path = zips[0]
+          sha_path = Path(f"{zip_path}.sha256")
+          assert sha_path.is_file(), f"Missing SHA-256 sidecar: {sha_path}"
+
+          first_bytes = zip_path.read_bytes()
+          first_sha = sha_path.read_text(encoding="utf-8")
+
+          subprocess.run([str(venv_python), "scripts/build.py"], check=True)
+          second_bytes = zip_path.read_bytes()
+          second_sha = sha_path.read_text(encoding="utf-8")
+
+          assert first_bytes == second_bytes, "Consecutive ZIP builds are not byte-identical"
+          assert first_sha == second_sha, "Consecutive .sha256 sidecars differ"
+
+          digest = hashlib.sha256(first_bytes).hexdigest()
+          assert first_sha.strip() == f"{digest}  {zip_path.name}", f"Unexpected sidecar: {first_sha!r}"
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = set(zf.namelist())
+          assert "plugin.json" in names
+          assert "main.py" in names
+          assert "cubism-versions.json" in names
+          assert not any(
+              n.startswith(("scripts/", "tests/", ".venv/", ".github/"))
+              or n in {"requirements.txt", "pyproject.toml", "pyrightconfig.json"}
+              for n in names
+          )
+
+          subprocess.run([str(cli), "validate", str(zip_path)], check=True)
+          print(f"Verified deterministic {zip_path.name} ({len(names)} entries, sha256={digest[:12]}...)")
+          '@ | .\.venv\Scripts\python.exe -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
