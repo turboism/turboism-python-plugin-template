@@ -1,163 +1,173 @@
 #!/usr/bin/env python3
-"""Vendor pure-Python dependencies and build a validated Turboism Python plugin ZIP."""
+"""Validate and package a Turboism Python plugin via the turboism-plugin CLI."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
-import shutil
+import os
 import subprocess
-import sys
-import zipfile
 from pathlib import Path
+from typing import Sequence
 
-MAX_ZIP_BYTES = 32 * 1024 * 1024
-MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
-MAX_ENTRIES = 2048
-EXCLUDED_TOP_LEVEL = {".git", ".venv", "dist", "scripts", "__pycache__", ".pytest_cache", ".mypy_cache"}
-EXCLUDED_DIR_NAMES = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache"}
+VENV_DIR_NAME = ".venv"
+MANIFEST_FILE_NAME = "plugin.json"
+POSIX_BIN_DIR_NAME = "bin"
+WINDOWS_SCRIPTS_DIR_NAME = "Scripts"
+WINDOWS_CLI_NAMES = (
+    "turboism-plugin.exe",
+    "turboism-plugin.cmd",
+    "turboism-plugin.bat",
+    "turboism-plugin",
+)
+POSIX_CLI_NAMES = ("turboism-plugin",)
+SETUP_GUIDANCE = (
+    "Run './scripts/setup.sh' (Linux/macOS) or '.\\scripts\\setup.ps1' (Windows) first."
+)
+VALIDATE_SUBCOMMAND = "validate"
+PACKAGE_SUBCOMMAND = "package"
+FLAG_SKIP_VENDOR = "--skip-vendor"
+FLAG_OUTPUT = "--output"
+FLAG_NO_SHA256 = "--no-sha256"
 
 
-def read_requirements(req_path: Path) -> list[str]:
-    if not req_path.is_file():
-        return []
-    lines = []
-    for raw in req_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        lines.append(line)
-    return lines
-
-
-def vendor_dependencies(project_root: Path, vendor_dir: Path, req_path: Path) -> None:
-    reqs = read_requirements(req_path)
-    if vendor_dir.exists():
-        shutil.rmtree(vendor_dir)
-    vendor_dir.mkdir(parents=True, exist_ok=True)
-    if not reqs:
-        return
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--only-binary=:all:",
-        "--platform",
-        "any",
-        "--implementation",
-        "py",
-        "--abi",
-        "none",
-        "--no-compile",
-        "--upgrade",
-        "--target",
-        str(vendor_dir),
-        "-r",
-        str(req_path),
+def _candidate_cli_paths(venv_dir: Path, *, is_windows: bool) -> list[Path]:
+    """Build ordered candidate paths for the turboism-plugin console script."""
+    windows_candidates = [
+        venv_dir / WINDOWS_SCRIPTS_DIR_NAME / name for name in WINDOWS_CLI_NAMES
     ]
-    subprocess.run(cmd, cwd=project_root, check=True)
+    posix_candidates = [
+        venv_dir / POSIX_BIN_DIR_NAME / name for name in POSIX_CLI_NAMES
+    ]
+    if is_windows:
+        return [*windows_candidates, *posix_candidates]
+    return [*posix_candidates, *windows_candidates]
 
 
-def sanitize_filename(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", value)
+def resolve_plugin_cli(project_root: Path, *, is_windows: bool | None = None) -> Path:
+    """Locate the turboism-plugin CLI executable inside the project virtual environment."""
+    venv_dir = project_root / VENV_DIR_NAME
+    if not venv_dir.is_dir():
+        raise SystemExit(
+            f"error: virtual environment '{VENV_DIR_NAME}' was not found in {project_root}. "
+            f"{SETUP_GUIDANCE}"
+        )
+
+    effective_windows = (os.name == "nt") if is_windows is None else is_windows
+    for candidate in _candidate_cli_paths(venv_dir, is_windows=effective_windows):
+        if candidate.is_file():
+            return candidate
+
+    raise SystemExit(
+        f"error: 'turboism-plugin' CLI was not found inside '{venv_dir}'. "
+        "Install a turboism_sdk release that bundles turboism-plugin. "
+        f"{SETUP_GUIDANCE}"
+    )
 
 
-def collect_plugin_files(project_root: Path, vendor_rel: str | None) -> list[tuple[Path, str]]:
-    files: list[tuple[Path, str]] = []
-    for child in sorted(project_root.iterdir()):
-        name = child.name
-        if name in EXCLUDED_TOP_LEVEL or name.startswith("."):
-            continue
-        if name == "requirements.txt":
-            continue
-        if child.is_symlink():
-            raise SystemExit(f"error: symbolic links are not allowed in plugin archives: {child}")
-        if child.is_file():
-            if child.suffix in {".pyc", ".pyo"}:
-                continue
-            files.append((child, name))
-        elif child.is_dir():
-            for item in sorted(child.rglob("*")):
-                if any(part in EXCLUDED_DIR_NAMES for part in item.relative_to(project_root).parts):
-                    continue
-                if item.is_symlink():
-                    raise SystemExit(f"error: symbolic links are not allowed in plugin archives: {item}")
-                if item.is_file():
-                    if item.suffix in {".pyc", ".pyo"}:
-                        continue
-                    rel = item.relative_to(project_root).as_posix()
-                    files.append((item, rel))
-    if vendor_rel:
-        vendor_path = project_root / vendor_rel
-        if not vendor_path.is_dir():
-            raise SystemExit(f"error: declared vendorDir does not exist: {vendor_rel}")
-    return files
+def ensure_safe_vendor_dir(project_root: Path) -> None:
+    """Create a declared relative vendorDir inside project_root when missing.
 
-
-def build_plugin_zip(project_root: Path, *, skip_vendor: bool) -> Path:
-    manifest_path = project_root / "plugin.json"
-    if not manifest_path.is_file():
-        raise SystemExit(f"error: missing {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    plugin_id = str(manifest.get("id") or "").strip()
-    version = str(manifest.get("version") or "").strip()
-    if not plugin_id or not version:
-        raise SystemExit("error: plugin.json must define non-empty 'id' and 'version'")
-
+    Invalid or escaping paths remain untouched so turboism-plugin validate reports
+    the authoritative contract violation.
+    """
+    manifest_path = project_root / MANIFEST_FILE_NAME
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(manifest, dict):
+        return
     python_cfg = manifest.get("python")
-    vendor_rel: str | None = None
-    if isinstance(python_cfg, dict):
-        vendor_rel = str(python_cfg.get("vendorDir") or "vendor").strip()
-        vendor_dir = (project_root / vendor_rel).resolve()
-        if vendor_dir == project_root.resolve() or not vendor_dir.is_relative_to(project_root.resolve()):
-            raise SystemExit(f"error: python.vendorDir escapes project root: {vendor_rel}")
-        if not skip_vendor:
-            vendor_dependencies(project_root, vendor_dir, project_root / "requirements.txt")
-        elif not vendor_dir.exists():
-            vendor_dir.mkdir(parents=True, exist_ok=True)
+    if not isinstance(python_cfg, dict):
+        return
+    raw_vendor = python_cfg.get("vendorDir")
+    if not isinstance(raw_vendor, str):
+        return
+    normalized = raw_vendor.strip().replace("\\", "/")
+    if not normalized or normalized.startswith("/") or ":" in normalized:
+        return
+    segments = [seg for seg in normalized.split("/") if seg not in ("", ".")]
+    if not segments or any(seg == ".." for seg in segments):
+        return
 
-    files = collect_plugin_files(project_root, vendor_rel)
-    if len(files) > MAX_ENTRIES:
-        raise SystemExit(f"error: archive has {len(files)} entries, exceeding limit of {MAX_ENTRIES}")
-
-    dist_dir = project_root / "dist"
-    dist_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = f"{sanitize_filename(plugin_id)}-{sanitize_filename(version)}.zip"
-    zip_path = dist_dir / archive_name
-
-    total_uncompressed = 0
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for src, rel in files:
-            data = src.read_bytes()
-            total_uncompressed += len(data)
-            if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
-                raise SystemExit(
-                    f"error: uncompressed archive size exceeds {MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB"
-                )
-            zf.writestr(rel, data)
-
-    zip_size = zip_path.stat().st_size
-    if zip_size > MAX_ZIP_BYTES:
-        zip_path.unlink(missing_ok=True)
-        raise SystemExit(f"error: compressed ZIP exceeds {MAX_ZIP_BYTES // (1024 * 1024)} MiB")
-
-    print(f"Built {zip_path} ({len(files)} files, {zip_size} bytes)")
-    return zip_path
+    root_resolved = project_root.resolve()
+    vendor_path = project_root.joinpath(*segments)
+    if vendor_path.is_symlink():
+        return
+    vendor_resolved = vendor_path.resolve()
+    if vendor_resolved == root_resolved or not vendor_resolved.is_relative_to(root_resolved):
+        return
+    if not vendor_path.exists():
+        vendor_path.mkdir(parents=True, exist_ok=True)
 
 
-def main() -> int:
+def build_plugin(
+    project_root: Path,
+    *,
+    skip_vendor: bool = False,
+    output: Path | None = None,
+    no_sha256: bool = False,
+    cli_path: Path | None = None,
+) -> int:
+    """Delegate plugin validation and deterministic packaging to turboism-plugin."""
+    resolved_root = project_root.resolve()
+    cli = cli_path if cli_path is not None else resolve_plugin_cli(resolved_root)
+
+    ensure_safe_vendor_dir(resolved_root)
+
+    validate_cmd = [str(cli), VALIDATE_SUBCOMMAND, str(resolved_root)]
+    validate_result = subprocess.run(validate_cmd, cwd=resolved_root, check=False)
+    if validate_result.returncode != 0:
+        return validate_result.returncode
+
+    package_cmd = [str(cli), PACKAGE_SUBCOMMAND, str(resolved_root)]
+    if skip_vendor:
+        package_cmd.append(FLAG_SKIP_VENDOR)
+    if output is not None:
+        package_cmd.extend([FLAG_OUTPUT, str(output)])
+    if no_sha256:
+        package_cmd.append(FLAG_NO_SHA256)
+
+    package_result = subprocess.run(package_cmd, cwd=resolved_root, check=False)
+    return package_result.returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the command-line parser for scripts/build.py."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--skip-vendor",
+        FLAG_SKIP_VENDOR,
         action="store_true",
-        help="Skip running pip install into vendor/ and package existing files as-is.",
+        help="Skip running pip install into vendorDir and package existing files as-is.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "-o",
+        FLAG_OUTPUT,
+        type=Path,
+        default=None,
+        help="Optional output .zip path (defaults to dist/<id>-<version>.zip).",
+    )
+    parser.add_argument(
+        FLAG_NO_SHA256,
+        action="store_true",
+        help="Skip writing the .zip.sha256 checksum sidecar.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for scripts/build.py."""
+    args = build_parser().parse_args(argv)
     project_root = Path(__file__).resolve().parent.parent
-    build_plugin_zip(project_root, skip_vendor=args.skip_vendor)
-    return 0
+    return build_plugin(
+        project_root,
+        skip_vendor=bool(args.skip_vendor),
+        output=args.output,
+        no_sha256=bool(args.no_sha256),
+    )
 
 
 if __name__ == "__main__":

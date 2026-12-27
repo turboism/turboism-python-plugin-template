@@ -1,18 +1,52 @@
 {
-  "schemaVersion": 2,
+  "format": "turboism.plugin.meta",
+  "schemaVersion": 3,
   "id": "com.example.my-python-plugin",
   "name": "My Python Plugin",
   "version": "0.1.0",
   "description": "Starter full-lifecycle Python plugin for Turboism.",
   "language": "py",
   "entry": "main.py:StarterPlugin",
-  "turboismApi": "[0.70.17,)",
-  "authors": [ {
-    "name": "Your Name"
-  } ],
+  "turboismApi": "[0.70.19,)",
+  "authors": [
+    {
+      "name": "Your Name"
+    }
+  ],
   "license": "MIT",
-  "permissions": [ "turboism.cubism.model.read", "turboism.cubism.model.write", "turboism.cubism.parameter.read", "turboism.action.register" ],
-  "hotReload": true,
+  "category": "workflow",
+  "tags": [
+    "python"
+  ],
+  "permissions": [
+    {
+      "id": "turboism.cubism.model.read",
+      "scope": "application",
+      "reason": "Inspect the active Cubism model."
+    },
+    {
+      "id": "turboism.cubism.model.write",
+      "scope": "application",
+      "reason": "Update parameter values on the active Cubism model."
+    },
+    {
+      "id": "turboism.cubism.parameter.read",
+      "scope": "application",
+      "reason": "Read parameter values before updating."
+    },
+    {
+      "id": "turboism.action.register",
+      "scope": "application",
+      "reason": "Register starter plugin action."
+    }
+  ],
+  "environment": {
+    "requiresCubism": true,
+    "ui": "swing"
+  },
+  "lifecycle": {
+    "hotReload": true
+  },
   "python": {
     "requiresPython": ">=3.10",
     "vendorDir": "vendor"

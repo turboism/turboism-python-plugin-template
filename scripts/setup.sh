@@ -1,140 +1,100 @@
 #!/usr/bin/env bash
-# Set up .venv and install the standalone turboism_sdk wheel with SHA-256 verification.
+# Set up .venv, install the verified turboism_sdk wheel, and configure plugin metadata
+# via turboism-plugin init.
 set -euo pipefail
 
-REPO="${TURBOISM_REPO:-turboism/Turboism}"
-CHANNEL="beta"
-VERSION=""
-WHEEL_PATH=""
-PYTHON_BIN="${PYTHON:-python3}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${PYTHON:-}"
+FORWARD_ARGS=()
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/setup.sh [--channel beta|stable] [--version <ver>] [--wheel <local-whl>] [--python <bin>]
+Usage: ./scripts/setup.sh [options]
+
+Options:
+  --channel <beta|stable>       Release channel to resolve (default: beta)
+  --version <version>           Explicit Turboism release version (e.g. 0.70.19-beta.1)
+  --wheel <local-whl>           Install from a local turboism_sdk wheel without network access
+  --python <bin>                Python 3.10+ interpreter to create .venv
+  --id <plugin-id>              Reverse-domain plugin ID (e.g. com.example.my-plugin)
+  --name <display-name>         Human-readable plugin name (e.g. "My Python Plugin")
+  --module <entry-module>       Entry Python module path (e.g. main.py)
+  --class-name <ClassName>      Entry plugin class name (e.g. StarterPlugin)
+  --author <author-name>        Plugin author name (e.g. "Your Name")
+  --requires-cubism <bool>      Set environment.requiresCubism in plugin.json (true or false)
+  --cubism-versions <v1,v2,...> Comma-separated supported Cubism Editor versions
+  -y, --yes, --non-interactive  Run without interactive prompts, using flags or existing defaults
+  -h, --help                    Show this help message
 EOF
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --channel)
-      CHANNEL="${2:-}"
-      shift 2
-      ;;
-    --version)
-      VERSION="${2:-}"
-      shift 2
-      ;;
-    --wheel)
-      WHEEL_PATH="${2:-}"
-      shift 2
-      ;;
     --python)
-      PYTHON_BIN="${2:-}"
+      [[ $# -ge 2 ]] || die "--python requires a value"
+      PYTHON_BIN="$2"
       shift 2
+      ;;
+    --python=*)
+      PYTHON_BIN="${1#*=}"
+      shift
       ;;
     -h|--help)
       usage
       exit 0
       ;;
+    --channel|--version|--wheel|--repo|--id|--name|--module|--class-name|--author|--requires-cubism|--cubism-versions)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      FORWARD_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --channel=*|--version=*|--wheel=*|--repo=*|--id=*|--name=*|--module=*|--class-name=*|--author=*|--requires-cubism=*|--cubism-versions=*)
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
+    -y|--yes|--non-interactive)
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
     *)
-      echo "error: unknown option: $1" >&2
-      usage >&2
-      exit 2
+      die "unknown option: $1 (run with --help for usage)"
       ;;
   esac
 done
 
-if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  echo "error: Python 3.10+ interpreter not found: $PYTHON_BIN" >&2
-  exit 1
-fi
+check_python() {
+  local candidate="$1"
+  command -v "$candidate" >/dev/null 2>&1 || return 1
+  "$candidate" -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1
+}
 
-"$PYTHON_BIN" -c 'import sys; assert sys.version_info >= (3, 10), f"Python 3.10+ required, found {sys.version}"'
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VENV_DIR="$ROOT/.venv"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-if [[ -n "$WHEEL_PATH" ]]; then
-  if [[ ! -f "$WHEEL_PATH" ]]; then
-    echo "error: wheel file not found: $WHEEL_PATH" >&2
-    exit 1
+if [[ -n "$PYTHON_BIN" ]]; then
+  if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    die "Python 3.10+ interpreter not found: $PYTHON_BIN"
   fi
-  RESOLVED_WHEEL="$WHEEL_PATH"
+  "$PYTHON_BIN" -c 'import sys; assert sys.version_info >= (3, 10), f"Python 3.10+ required, found {sys.version}"'
 else
-  RESOLVED_WHEEL="$("$PYTHON_BIN" - "$REPO" "$CHANNEL" "$VERSION" "$TMP_DIR" <<'PYEOF'
-import hashlib
-import json
-import re
-import sys
-import urllib.request
-from pathlib import Path
-
-repo, channel, requested_version, tmp_dir = sys.argv[1:5]
-headers = {"Accept": "application/vnd.github+json", "User-Agent": "turboism-python-plugin-template"}
-
-
-def fetch_json(url: str):
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def download_file(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        dest.write_bytes(resp.read())
-
-
-if requested_version:
-    tag = requested_version if requested_version.startswith("v") else f"v{requested_version}"
-    release = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
-elif channel == "stable":
-    release = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest")
-elif channel == "beta":
-    releases = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=50")
-    candidates = [
-        r for r in releases
-        if not r.get("draft")
-        and any(a.get("name", "").startswith("turboism_sdk-") and a.get("name", "").endswith(".whl") for a in r.get("assets", []))
-        and re.fullmatch(r"v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?", r.get("tag_name", ""))
-    ]
-    if not candidates:
-        raise SystemExit("error: no published Turboism release with a turboism_sdk wheel asset was found")
-    release = candidates[0]
-else:
-    raise SystemExit(f"error: unsupported channel: {channel} (expected beta or stable)")
-
-assets = {a["name"]: a for a in release.get("assets", [])}
-wheels = [name for name in assets if name.startswith("turboism_sdk-") and name.endswith("-py3-none-any.whl")]
-if len(wheels) != 1:
-    raise SystemExit(f"error: expected exactly one turboism_sdk wheel in {release.get('tag_name')}, found {wheels}")
-wheel_name = wheels[0]
-sha_name = f"{wheel_name}.sha256"
-if sha_name not in assets:
-    raise SystemExit(f"error: missing checksum sidecar {sha_name} in {release.get('tag_name')}")
-
-out_dir = Path(tmp_dir)
-wheel_file = out_dir / wheel_name
-sha_file = out_dir / sha_name
-download_file(assets[wheel_name]["browser_download_url"], wheel_file)
-download_file(assets[sha_name]["browser_download_url"], sha_file)
-
-expected_sha = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
-actual_sha = hashlib.sha256(wheel_file.read_bytes()).hexdigest().lower()
-if actual_sha != expected_sha:
-    raise SystemExit(f"error: SHA-256 mismatch for {wheel_name}: expected {expected_sha}, got {actual_sha}")
-
-print(str(wheel_file))
-PYEOF
-)"
+  if check_python python3; then
+    PYTHON_BIN="python3"
+  elif check_python python; then
+    PYTHON_BIN="python"
+  else
+    die "Python 3.10+ interpreter not found (checked python3 and python)"
+  fi
 fi
 
-if [[ ! -d "$VENV_DIR" ]]; then
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+IMPL_SCRIPT="$SCRIPT_DIR/_setup_impl.py"
+if command -v cygpath >/dev/null 2>&1; then
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*)
+      IMPL_SCRIPT="$(cygpath -w "$IMPL_SCRIPT")"
+      ;;
+  esac
 fi
 
-"$VENV_DIR/bin/python" -m pip install --no-deps --force-reinstall "$RESOLVED_WHEEL"
-echo "Installed turboism_sdk into $VENV_DIR"
-echo "Select $VENV_DIR/bin/python as your editor interpreter for Pylance/PyCharm completion."
+exec "$PYTHON_BIN" "$IMPL_SCRIPT" "${FORWARD_ARGS[@]}"

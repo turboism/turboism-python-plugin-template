@@ -2,5 +2,7 @@
 vendor/
 dist/
 __pycache__/
+.mypy_cache/
+.pytest_cache/
 *.py[cod]
 .DS_Store
